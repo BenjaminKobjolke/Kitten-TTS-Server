@@ -1,12 +1,29 @@
 import io
 import json
 import unittest
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import utils
 import engine
 import dataserver_cli
+
+
+@contextmanager
+def loaded_engine(session, accepted_voice):
+    """Fake a loaded model whose phonemizer returns its input unchanged."""
+    with (
+        patch.object(engine, "MODEL_LOADED", True),
+        patch.object(engine, "onnx_session", session),
+        patch.object(engine, "voices_data", {"voice": np.zeros((1, 4))}),
+        patch.object(engine, "_voice_aliases", {"Bruno": "voice"}),
+        patch.object(engine, "phonemizer_backend") as backend,
+        patch.object(engine, "text_cleaner", lambda text: list(range(len(text)))),
+        patch.object(engine, "get_all_accepted_voices", return_value=[accepted_voice]),
+    ):
+        backend.phonemize.side_effect = lambda texts: texts
+        yield
 
 
 class SplitIntoSentencesTests(unittest.TestCase):
@@ -106,17 +123,7 @@ class SynthesizeTokenLimitTests(unittest.TestCase):
         session.get_providers.return_value = ["CPUExecutionProvider"]
         session.run.side_effect = infer
 
-        with (
-            patch.object(engine, "MODEL_LOADED", True),
-            patch.object(engine, "onnx_session", session),
-            patch.object(engine, "voices_data", {"voice": np.zeros((1, 4))}),
-            patch.object(engine, "_voice_aliases", {"Bruno": "voice"}),
-            patch.object(engine, "phonemizer_backend") as backend,
-            patch.object(engine, "text_cleaner", lambda text: list(range(len(text)))),
-            patch.object(engine, "get_all_accepted_voices", return_value=["voice"]),
-        ):
-            backend.phonemize.side_effect = lambda texts: texts
-
+        with loaded_engine(session, "voice"):
             audio, sample_rate = engine.synthesize("word " * 400, "voice")
 
         self.assertTrue(submitted_lengths)
@@ -132,15 +139,23 @@ class SynthesizeTokenLimitTests(unittest.TestCase):
 class DataserverCliTests(unittest.TestCase):
     def test_synthesis_failure_includes_chunk_and_original_cause(self):
         with (
-            patch.object(dataserver_cli.engine, "get_available_voices", return_value=["Bruno"]),
-            patch.object(dataserver_cli.utils, "chunk_text_by_sentences", return_value=["failing text"]),
+            patch.object(
+                dataserver_cli.engine, "get_available_voices", return_value=["Bruno"]
+            ),
+            patch.object(
+                dataserver_cli.utils,
+                "chunk_text_by_sentences",
+                return_value=["failing text"],
+            ),
             patch.object(
                 dataserver_cli.engine,
                 "synthesize",
                 side_effect=RuntimeError("invalid expand shape"),
             ) as synthesize,
         ):
-            with self.assertRaisesRegex(RuntimeError, "failing text.*invalid expand shape"):
+            with self.assertRaisesRegex(
+                RuntimeError, "failing text.*invalid expand shape"
+            ):
                 dataserver_cli.synth("failing text", "output")
 
         synthesize.assert_called_once_with(
@@ -153,14 +168,19 @@ class DataserverCliTests(unittest.TestCase):
 
         with (
             patch.object(dataserver_cli.engine, "load_model", return_value=True),
-            patch.object(dataserver_cli, "synth", side_effect=[None, RuntimeError("model error")]),
+            patch.object(
+                dataserver_cli, "synth", side_effect=[None, RuntimeError("model error")]
+            ),
             patch("sys.stdin", io.StringIO(requests)),
             patch("sys.stdout", output),
         ):
             self.assertEqual(dataserver_cli.serve(), 0)
 
         replies = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(replies, [{"ready": True}, {"ok": True}, {"ok": False, "error": "model error"}])
+        self.assertEqual(
+            replies,
+            [{"ready": True}, {"ok": True}, {"ok": False, "error": "model error"}],
+        )
 
     def test_two_thousand_character_request_produces_bounded_audio(self):
         class Session:
@@ -180,23 +200,26 @@ class DataserverCliTests(unittest.TestCase):
         written = {}
 
         with (
-            patch.object(dataserver_cli.engine, "get_available_voices", return_value=["Bruno"]),
-            patch.object(engine, "MODEL_LOADED", True),
-            patch.object(engine, "onnx_session", session),
-            patch.object(engine, "voices_data", {"voice": np.zeros((1, 4))}),
-            patch.object(engine, "_voice_aliases", {"Bruno": "voice"}),
-            patch.object(engine, "phonemizer_backend") as backend,
-            patch.object(engine, "text_cleaner", lambda text: list(range(len(text)))),
-            patch.object(engine, "get_all_accepted_voices", return_value=["Bruno"]),
+            patch.object(
+                dataserver_cli.engine, "get_available_voices", return_value=["Bruno"]
+            ),
+            loaded_engine(session, "Bruno"),
             patch.object(dataserver_cli.os, "makedirs"),
-            patch.object(dataserver_cli.sf, "write", side_effect=lambda path, audio, *a, **kw: written.update(path=path, audio=audio)),
+            patch.object(
+                dataserver_cli.sf,
+                "write",
+                side_effect=lambda path, audio, *a, **kw: written.update(
+                    path=path, audio=audio
+                ),
+            ),
         ):
-            backend.phonemize.side_effect = lambda texts: texts
             dataserver_cli.synth("word " * 400, "output")
 
         self.assertTrue(submitted_lengths)
         self.assertGreater(len(submitted_lengths), 1)
-        self.assertTrue(all(length <= engine.MODEL_TOKEN_LIMIT for length in submitted_lengths))
+        self.assertTrue(
+            all(length <= engine.MODEL_TOKEN_LIMIT for length in submitted_lengths)
+        )
         self.assertEqual(written["path"].replace("\\", "/"), "output/speech.mp3")
         self.assertGreater(written["audio"].size, 0)
 
