@@ -16,6 +16,7 @@ dependencies = [
     "PyYAML",
     "python-multipart",
     "requests",
+    "filelock==4.3.0",
     "Jinja2",
     "watchdog",
     "aiofiles",
